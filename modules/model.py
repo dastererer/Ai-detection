@@ -7,13 +7,15 @@ import json
 from modules.extract_features import extract_linguistic_features
 from transformers import AutoTokenizer, AutoModel
 from modules.tools import normalize
+from peft import LoraConfig, get_peft_model, PeftModel
 
 
 def define_tokenizer(model_path):
     return AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
 
 class Detector(torch.nn.Module):
-    def __init__(self, model_path, tokenizer, max_token_length, device=None, preprocessor=None, feature_columns=None, results=None):
+    def __init__(self, model_path, tokenizer, max_token_length, device=None, preprocessor=None, feature_columns=None, results=None,
+                 use_lora=False):
         super().__init__()
         self.model = AutoModel.from_pretrained(model_path)
         self.model_path = model_path
@@ -34,6 +36,15 @@ class Detector(torch.nn.Module):
         else:
             self.feature_columns = feature_columns
             self.detection_layer = torch.nn.Linear(self.model.config.hidden_size + len(feature_columns), 2)
+        if use_lora:
+            config_lora = LoraConfig(
+                r=16,
+                lora_alpha=32,
+                target_modules="all-linear",
+                lora_dropout=0.05,
+                bias="none"
+            )
+            self.model = get_peft_model(self.model, config_lora)
 
     def forward(self, encoding, linguistic_features=None):
 
@@ -61,8 +72,8 @@ class Detector(torch.nn.Module):
         return logits
 
 class HybridDetector(torch.nn.Module):
-    def __init__(self, model_path, tokenizer, max_token_length, feature_columns, preprocessor, device=None,
-                 results=None):
+    def __init__(self, model_path, tokenizer, max_token_length, feature_columns=None, preprocessor=None, device=None,
+                 results=None, use_lora=False):
         super().__init__()
         self.model = AutoModel.from_pretrained(model_path)
         self.model_path = model_path
@@ -80,7 +91,9 @@ class HybridDetector(torch.nn.Module):
         self.max_token_length = max_token_length
         self.feature_columns = feature_columns
 
-        combined_size = self.model.config.hidden_size + len(feature_columns)
+        combined_size = self.model.config.hidden_size + len(feature_columns)\
+        if feature_columns is not None else self.model.config.hidden_size
+
         intermediate_size = combined_size // 2
 
         self.detection_layer = torch.nn.Sequential(
@@ -91,10 +104,17 @@ class HybridDetector(torch.nn.Module):
             torch.nn.Linear(intermediate_size, 2)
         )
 
-    def forward(self, encoding, linguistic_features):
+        if use_lora:
+            config_lora = LoraConfig(
+                r=16,
+                lora_alpha=32,
+                target_modules="all-linear",
+                lora_dropout=0.05,
+                bias="none"
+            )
+            self.model = get_peft_model(self.model, config_lora)
 
-        if linguistic_features is None:
-            raise ValueError("HybridDetector requires linguistic_features.")
+    def forward(self, encoding, linguistic_features=None):
 
         outputs = self.model(**encoding)
 
@@ -102,7 +122,9 @@ class HybridDetector(torch.nn.Module):
 
         cls_embeddings = hidden[:, 0, :]
 
-        combined_features = torch.cat([cls_embeddings, linguistic_features], dim=1)
+        combined_features = torch.cat([cls_embeddings, linguistic_features], dim=1) \
+        if linguistic_features is not None else cls_embeddings
+
         logits = self.detection_layer(combined_features)
 
         return logits
@@ -116,11 +138,14 @@ def save_model(save_path, detector):
 
     torch.save(detector.state_dict(), save_path / "model.pt")
 
-    config = {
-        "features": detector.feature_columns,
-        "model_path": detector.model_path,
-        "max_token_length": detector.max_token_length
-    }
+    config = {"features": detector.feature_columns, "model_path": detector.model_path,
+              "max_token_length": detector.max_token_length,
+              "detector_type": "hybrid" if isinstance(detector, HybridDetector) else "linear",
+              "use_lora": isinstance(detector.model, PeftModel)}
+
+    if config["use_lora"]:
+        lora_config = detector.model.peft_config["default"]
+        lora_config.save_pretrained(save_path / "lora")
 
     if detector.preprocessor is not None:
         joblib.dump(detector.preprocessor, save_path / "preprocessor.joblib")
@@ -161,8 +186,6 @@ def load_model(saved_model_path, model_type):
         preprocessor = None
 
     if model_type == "hybrid":
-        if features is None:
-            raise ValueError("Cannot load a hybrid model from a checkpoint without linguistic features.")
         detector = HybridDetector(
         model_path=model_path,
         feature_columns=features,
@@ -176,6 +199,10 @@ def load_model(saved_model_path, model_type):
         tokenizer=tokenizer,
         preprocessor=preprocessor,
         max_token_length=max_token_length)
+
+    if config.get("use_lora", False):
+        lora_config = LoraConfig.from_pretrained(saved_model_path / "lora")
+        detector.model = get_peft_model(detector.model, lora_config)
 
     state_dict = torch.load(
         saved_model,

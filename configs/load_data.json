@@ -4,7 +4,19 @@
   "checkpoint_folder": "ai_detection/models/checkpoints/",
   "save_model_priority": "f1",
   "preprocess_folder": "ai_detection/data/processed/",
-  "models": [
+  "models_linear": [
+    "answerdotai/ModernBERT-large",
+    "chandar-lab/NeoBERT",
+    "google/bigbird-roberta-base",
+    "microsoft/deberta-v3-base"
+  ],
+  "models_hybrid": [
+    "answerdotai/ModernBERT-large",
+    "chandar-lab/NeoBERT",
+    "google/bigbird-roberta-base",
+    "microsoft/deberta-v3-base"
+  ],
+  "models_lora": [
     "answerdotai/ModernBERT-large",
     "chandar-lab/NeoBERT",
     "google/bigbird-roberta-base",
