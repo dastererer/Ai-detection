@@ -44,7 +44,14 @@ def recover(colab, session, receipt, local_receipt, deadline, sleep=time.sleep):
     return last_state if last_state != "gone" else "unknown"
 
 
-def replace_session(colab, gpu, deadline):
+def allocation_args(name, gpu, high_mem):
+    args = ["new", "-s", name, "--gpu", gpu]
+    if high_mem:
+        args.append("--high-mem")
+    return args
+
+
+def replace_session(colab, gpu, deadline, high_mem=True):
     for delay in (0, 30, 60):
         if time.time() + delay >= deadline:
             break
@@ -52,7 +59,7 @@ def replace_session(colab, gpu, deadline):
             time.sleep(delay)
         name = "ai-detection-" + uuid.uuid4().hex[:10]
         try:
-            colab(["new", "-s", name, "--gpu", gpu, "--high-mem"], capture=True)
+            colab(allocation_args(name, gpu, high_mem), capture=True)
             return name
         except subprocess.CalledProcessError as error:
             output = error.stdout or ""

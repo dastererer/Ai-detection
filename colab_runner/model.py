@@ -12,7 +12,7 @@ def define_tokenizer(model_path):
     return AutoTokenizer.from_pretrained(model_path)
 
 class Detector(torch.nn.Module):
-    def __init__(self, model_path, tokenizer, max_token_length, device=None, preprocessor=None, feature_columns=None, results=None, model_options=None):
+    def __init__(self, model_path, tokenizer, max_token_length, device=None, preprocessor=None, feature_columns=None, results=None, model_options=None, head="linear"):
         super().__init__()
         self.model_options = model_options or {}
         self.model = AutoModel.from_pretrained(model_path, **self.model_options)
@@ -28,13 +28,19 @@ class Detector(torch.nn.Module):
         else:
             self.device = device
         self.max_token_length = max_token_length
-        if feature_columns is None:
-            self.detection_layer = torch.nn.Linear(self.model.config.hidden_size, 2)
-            self.feature_columns = feature_columns
+        self.feature_columns = feature_columns
+        self.head = head
+        width = self.model.config.hidden_size + len(feature_columns or [])
+        if head == "hybrid":
+            middle = width // 2
+            self.detection_layer = torch.nn.Sequential(
+                torch.nn.Linear(width, middle), torch.nn.LayerNorm(middle),
+                torch.nn.GELU(), torch.nn.Dropout(0.1), torch.nn.Linear(middle, 2),
+            )
+        elif head == "linear":
+            self.detection_layer = torch.nn.Linear(width, 2)
         else:
-            self.feature_columns = feature_columns
-            self.detection_layer = torch.nn.Linear(self.model.config.hidden_size + len(feature_columns), 2)
-
+            raise ValueError(f"Unknown classifier head: {head}")
 
     def forward(self, encoding, linguistic_features=None):
 
@@ -71,6 +77,7 @@ def save_model(save_path, detector):
 
     config = {
         "features": detector.feature_columns,
+        "head": getattr(detector, "head", "linear"),
         "model_path": detector.model_path,
         "max_token_length": detector.max_token_length,
         "model_options": detector.model_options
@@ -111,7 +118,7 @@ def load_model(saved_model_path):
     tokenizer=tokenizer,
     preprocessor=preprocessor,
     max_token_length=max_token_length,
-    model_options=config.get("model_options", {}))
+    model_options=config.get("model_options", {}), head=config.get("head", "linear"))
 
     state_dict = torch.load(
         saved_model,

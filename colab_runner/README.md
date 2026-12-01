@@ -2,6 +2,24 @@
 
 This runner is self-contained in `colab_runner`. Its training, model and data helpers are separate copies adapted for Colab. The original project modules and notebooks do not depend on this folder and can be used without it. The runner reads existing prepared Parquet datasets. No plots are generated.
 
+## DeBERTa 60-epoch run
+
+From the project root with an authenticated Colab CLI:
+
+```bash
+python3 -m colab_runner.launch --config colab_runner/deberta60.json --run
+```
+
+This profile audits the cached MAGE parquet on the selected runtime and trains
+DeBERTa-v3-base with the hybrid head, text only, at 512 tokens for 60 epochs.
+Early stopping is disabled. At startup the worker searches for the largest
+per-device batch that passes two full-length training steps, including AdamW
+state, then restores the starting weights and RNG. The selected size is printed
+and stored in the experiment config. A resumed run reuses that size and
+requires a GPU with enough available memory. The coordinator retains the
+40 GPU-hour invocation budget. Rerun the same command to continue a paused run.
+Testing uses the weights with the highest validation F1.
+
 ## Settings
 
 Edit `colab_runner/config.json`. `drive_project` is set to `/content/drive/MyDrive/ai_detection`, matching the supplied Google Drive folder hierarchy. With Drive mounted at `/content/drive`, the prepared datasets are in `/content/drive/MyDrive/ai_detection/data/processed/tokenized`. These paths still need a live mount/read check in Colab. The data and output folders are relative to that project folder. Local work stays on the runtime disk.

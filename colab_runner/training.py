@@ -1,9 +1,34 @@
 from pathlib import Path
 import math
+from time import monotonic
+from datetime import timedelta
 import torch
-from tqdm import tqdm
 from colab_runner.model import save_model
 from colab_runner.checkpoints import save_json, save_checkpoint, load_checkpoint, restore_random_state, training_results
+
+
+def duration(seconds):
+    return str(timedelta(seconds=round(seconds)))
+
+
+class Progress:
+    """Emit a first update, a periodic heartbeat, and the last batch of a phase."""
+    def __init__(self, label, total, start=0):
+        self.label = label
+        self.total = total
+        self.start = start
+        self.started = self.last = monotonic()
+
+    def due(self, done):
+        return done in (self.start + 1, self.total) or monotonic() - self.last >= 15
+
+    def report(self, done, detail):
+        now = monotonic()
+        rate = (done - self.start) / max(now - self.started, 1e-6)
+        eta = duration((self.total - done) / rate)
+        print(f"[progress] {self.label} | {done}/{self.total} ({done/self.total:.1%})"
+              f" | {rate:.2f} batch/s | ETA {eta} | {detail}", flush=True)
+        self.last = now
 
 
 def _check_best_model(metrics, priority, model, best_metrics, best_state_dict, best_step, cur_step):
@@ -39,6 +64,8 @@ def evaluate(detector, loader, criterion, best_metrics=None, best_state_dict=Non
         fp = 0
         fn = 0
 
+        phase = "Validation" if select_best else "Test"
+        progress = Progress(phase, len(loader))
         for i, batch in enumerate(loader):
             labels = batch["label"].to(device)
             with torch.autocast(device_type=device.type, dtype=torch.float16,
@@ -55,6 +82,8 @@ def evaluate(detector, loader, criterion, best_metrics=None, best_state_dict=Non
             tp += ((predictions == 1) & (labels == 1)).sum().item()
             fp += ((predictions == 1) & (labels == 0)).sum().item()
             fn += ((predictions == 0) & (labels == 1)).sum().item()
+            if progress.due(i + 1):
+                progress.report(i + 1, f"{sample_counter} texts | loss {error_sum/sample_counter:.4f}")
 
     if sample_counter == 0:
         raise ValueError("Validation or test loader is empty.")
@@ -68,6 +97,9 @@ def evaluate(detector, loader, criterion, best_metrics=None, best_state_dict=Non
     }
     if not all(math.isfinite(value) for value in metrics.values()):
         raise ValueError("Evaluation produced non-finite metrics.")
+    print(f"{phase} complete | loss {metrics['loss']:.4f} | F1 {metrics['f1']:.4f}"
+          f" | accuracy {metrics['accuracy']:.2%} | precision {metrics['precision']:.2%}"
+          f" | recall {metrics['recall']:.2%} | FP {fp} | FN {fn}", flush=True)
     if select_best:
         best_metrics, best_state_dict, best_step = _check_best_model(metrics, priority, detector, best_metrics, best_state_dict, best_step, cur_step)
     return best_metrics, best_state_dict, best_step, metrics
@@ -101,10 +133,10 @@ def record_evaluation(state, metrics, priority, steps_per_epoch, min_epochs, pat
     if patience_epochs is not None and state["step"] >= min_epochs * steps_per_epoch:
         if state["step"] - state["meaningful_step"] >= math.ceil(patience_epochs * steps_per_epoch):
             state["status"] = "early_stopped"
-    print(state["evaluations"][-1], flush=True)
+    print(f"Selected validation step: {state['best_step']} | epoch {state['best_epoch']}", flush=True)
 
 
-def train_one_epoch(detector, loader_train, loader_val, optimizer, criterion, scaler, best_metrics, best_state_dict, best_step, eval_step=None, step_results=None, start_step=0, epoch=1, save_path=None, priority="accuracy", state=None, checkpoint_callback=None, checkpoint_steps=250, min_epochs=2, patience_epochs=None, min_delta=0.0075, stop_callback=None):
+def train_one_epoch(detector, loader_train, loader_val, optimizer, criterion, scaler, best_metrics, best_state_dict, best_step, eval_step=None, step_results=None, start_step=0, epoch=1, save_path=None, priority="accuracy", state=None, checkpoint_callback=None, checkpoint_steps=250, min_epochs=2, patience_epochs=None, min_delta=0.0075, stop_callback=None, total_epochs=None):
     if state is None:
         state = initial_state(epoch, start_step)
         state.update(best_metrics=best_metrics, best_state_dict=best_state_dict, best_step=best_step)
@@ -115,11 +147,15 @@ def train_one_epoch(detector, loader_train, loader_val, optimizer, criterion, sc
     next_batch = state["next_batch"]
     epoch_results = None
 
-    for i, batch in tqdm(enumerate(loader_train), total=len(loader_train), desc="Training: ", smoothing=0.05):
+    epoch_label = f"Epoch {epoch}/{total_epochs}" if total_epochs else f"Epoch {epoch}"
+    progress = None
+    for i, batch in enumerate(loader_train):
         if i < next_batch:
             continue
         if "resume_random_state" in state:
             restore_random_state(state.pop("resume_random_state"))
+        if progress is None:
+            progress = Progress(epoch_label, len(loader_train), i)
         optimizer.zero_grad()
         labels = batch["label"].to(device)
         with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=scaler.is_enabled()):
@@ -138,6 +174,14 @@ def train_one_epoch(detector, loader_train, loader_val, optimizer, criterion, sc
         state["step"] += 1
         state["next_batch"] = i + 1
         at_end = i + 1 == len(loader_train)
+        if progress.due(i + 1):
+            detail = (f"step {state['step']} | loss {loss.item():.4f}"
+                      f" | epoch mean {state['loss_sum']/state['sample_counter']:.4f}"
+                      f" | lr {optimizer.param_groups[0]['lr']:.2g}")
+            if device.type == "cuda":
+                detail += f" | allocated {torch.cuda.memory_allocated(device)/2**30:.1f} GiB"
+            progress.report(i + 1, detail)
+        overhead_start = monotonic()
         should_evaluate = at_end or (eval_step is not None and state["step"] % eval_step == 0)
         if should_evaluate:
             state["best_metrics"], state["best_state_dict"], state["best_step"], epoch_results = evaluate(
@@ -152,6 +196,7 @@ def train_one_epoch(detector, loader_train, loader_val, optimizer, criterion, sc
         if checkpoint_callback is not None:
             if should_evaluate or state["step"] % checkpoint_steps == 0 or state["status"] != "training":
                 checkpoint_callback(state)
+        progress.started += monotonic() - overhead_start
         if state["status"] != "training":
             break
 
@@ -199,6 +244,7 @@ def train(epochs, detector, loader_train, loader_val, optimizer, criterion, fp16
 
     def persist(current_state):
         if checkpoint_path is not None:
+            print(f"Saving checkpoint locally at step {current_state['step']} ...", flush=True)
             save_checkpoint(checkpoint_path, detector, optimizer, scaler, current_state, settings)
         if folder is not None:
             save_json(folder / "results.json", training_results(current_state, priority))
@@ -217,7 +263,7 @@ def train(epochs, detector, loader_train, loader_val, optimizer, criterion, fp16
             eval_step=eval_step, epoch=epoch, priority=priority, state=state,
             checkpoint_callback=persist, checkpoint_steps=checkpoint_steps,
             min_epochs=min_epochs, patience_epochs=patience_epochs, min_delta=min_delta,
-            stop_callback=stop_callback,
+            stop_callback=stop_callback, total_epochs=epochs,
         )
         if state["next_batch"] == len(loader_train):
             state["epochs"].append({

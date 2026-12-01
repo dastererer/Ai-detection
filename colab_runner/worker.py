@@ -11,6 +11,7 @@ import torch
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer
 from huggingface_hub import model_info
+from colab_runner.batch_probe import largest_batch
 from colab_runner.model import Detector
 from colab_runner.data_tools import collate_batch
 from colab_runner.training import train, evaluate
@@ -56,9 +57,11 @@ def validate_config(config):
         raise ValueError("This experiment uses a shared context limit of at most 512 tokens.")
     if not 1 <= config["min_epochs"] <= config["epochs"]:
         raise ValueError("Expected 1 <= min_epochs <= epochs.")
-    if config["batch_size"] < 1 or config["learning_rate"] <= 0 or config["weight_decay"] < 0:
+    if config["batch_size"] == "auto" and config["variants"] != ["text_only"]:
+        raise ValueError("Automatic batch probing supports text_only runs.")
+    if (config["batch_size"] != "auto" and config["batch_size"] < 1) or config["learning_rate"] <= 0 or config["weight_decay"] < 0:
         raise ValueError("Invalid optimizer or batch settings.")
-    if config["min_delta"] < 0 or config["patience_epochs"] <= 0:
+    if config["min_delta"] < 0 or (config["patience_epochs"] is not None and config["patience_epochs"] <= 0):
         raise ValueError("Invalid early stopping settings.")
     if config["eval_step"] < 1 or config["checkpoint_steps"] < 1:
         raise ValueError("Intervals must be positive.")
@@ -85,6 +88,7 @@ def audit(config):
     fingerprint = None
     for model in config["models"]:
         path = drive / config["data_folder"] / f"{model.rsplit('/', 1)[-1]}_{config['dataset']}.parquet"
+        print(f"Auditing {path.name} ...", flush=True)
         data, report = prepare_data(path, config["features"])
         if fingerprint is not None and fingerprint != report["sample_fingerprint"]:
             raise ValueError(f"Samples, split order or features differ for {model}.")
@@ -125,9 +129,11 @@ def run_model(config, model, deadline=None):
     local_run = Path(config["local_folder"]) / config["run_name"]
     local_data = local_run / "data" / Path(info["path"]).name
     if not local_data.exists() or file_hash(local_data) != info["sha256"]:
+        print(f"Copying {local_data.name} from Drive ...", flush=True)
         copy_verified(info["path"], local_data)
     if file_hash(local_data) != info["sha256"]:
         raise ValueError("Prepared dataset changed after the audit.")
+    print(f"Reading and validating {local_data.name} ...", flush=True)
     data, report = prepare_data(local_data, config["features"])
     if report["sample_fingerprint"] != manifest["data_audit"]["sample_fingerprint"]:
         raise ValueError("Prepared samples differ from the run manifest.")
@@ -165,19 +171,30 @@ def run_model(config, model, deadline=None):
         torch.cuda.manual_seed_all(config["seed"])
         features = config["features"] if variant == "with_features" else None
         datasets, preprocessor = make_datasets(data, tokenizer, features, config["max_token_length"])
+        print(f"Loading {model} | {variant} | {config['epochs']} epochs | {config['max_token_length']} tokens", flush=True)
+        detector = Detector(model, tokenizer, config["max_token_length"], device="cuda", preprocessor=preprocessor, feature_columns=features, model_options=options, head=config.get("head", "linear")).to("cuda")
+        batch_size = config["batch_size"]
+        if batch_size == "auto":
+            if (drive_folder / "resume.pt").is_file():
+                metadata = json.loads((drive_folder / "config.json").read_text())
+                if metadata["experiment_id"] != signature:
+                    raise ValueError("Checkpoint belongs to a different experiment.")
+                batch_size = metadata["resolved_batch_size"]
+            else:
+                batch_size = largest_batch(detector, config["max_token_length"], config["fp16"], len(datasets["train"]))
+        print(f"Training batch size: {batch_size}", flush=True)
         loaders = {}
         for split, dataset in datasets.items():
             loaders[split] = DataLoader(
-                dataset, batch_size=config["batch_size"], shuffle=split == "train", num_workers=0,
+                dataset, batch_size=batch_size, shuffle=split == "train", num_workers=0,
                 collate_fn=partial(collate_batch, tokenizer=tokenizer),
                 generator=torch.Generator().manual_seed(config["seed"]),
             )
-        detector = Detector(model, tokenizer, config["max_token_length"], device="cuda", preprocessor=preprocessor, feature_columns=features, model_options=options).to("cuda")
         optimizer = torch.optim.AdamW(detector.parameters(), lr=config["learning_rate"], weight_decay=config["weight_decay"])
         criterion = torch.nn.CrossEntropyLoss()
         save_json(local_folder / "config.json", {
             "experiment_id": signature, "model": model, "variant": variant, "settings": config,
-            "revision": info["revision"], "model_options": options, "data_sha256": info["sha256"],
+            "resolved_batch_size": batch_size, "revision": info["revision"], "model_options": options, "data_sha256": info["sha256"],
             "gpu": properties.name, "vram_bytes": properties.total_memory,
             "torch": str(torch.__version__), "cuda": torch.version.cuda,
         })
@@ -187,7 +204,10 @@ def run_model(config, model, deadline=None):
             raise ValueError("Local-only checkpoint found. Recover it before reusing this run folder.")
 
         def sync(state):
+            print(f"Copying checkpoint to Drive at step {state['step']} ...", flush=True)
+            before = time.monotonic()
             sync_results(local_folder, drive_folder)
+            print(f"Drive checkpoint verified in {time.monotonic()-before:.1f}s", flush=True)
 
         started = time.time()
         detector, _ = train(
@@ -207,7 +227,9 @@ def run_model(config, model, deadline=None):
             results["test"] = test
         results["last_invocation_seconds"] = time.time() - started
         save_json(local_folder / "results.json", results)
+        print(f"Uploading {results['status']} run artifacts to Drive ...", flush=True)
         sync_results(local_folder, drive_folder, include_model=True)
+        print(f"Verified run artifacts: {drive_folder}", flush=True)
         summaries.append({"model": model, "variant": variant, **results})
         if results["status"] == "completed":
             (local_folder / "resume.pt").unlink(missing_ok=True)
